@@ -212,6 +212,18 @@
     { re: /(?:奋战|狂怒)(?:单位|的)/, filter: { keyword: 'fury' } },
     { re: /老兵(?:单位|的)/, filter: { keyword: 'veteran' } },
   ];
+  let buffTargetSerial = 0;
+  // 仅从「使1个<限定>」的限定短语中抽取筛选条件，避免整句其他位置的词污染目标
+  function targetDescFilter(desc) {
+    const f = {};
+    for (const q of FILTERS) {
+      const m = String(desc).match(q.re);
+      if (m) Object.assign(f, typeof q.filter === 'function' ? q.filter(m) : q.filter);
+    }
+    const country = String(desc).match(/(苏联|英国|美国|德国|日本|法国|意大利|波兰|芬兰|澳新军团)/);
+    if (country) f.set = country[1];
+    return f;
+  }
   // 动作：返回 { op, ... }，可在 build 里用已解析出的 target/数值
   const ACTIONS = [
     // ★★ 「获得等同于**上一回合被消灭的单位数量**的指挥点」（2026-09-22，制作者报）
@@ -339,6 +351,16 @@
     //   「获得重甲」先命中即 break → 数值 1 丢失、整句吃歪。
     //   尾巴「直至本回合结束」一并吃掉（水箱坦克卡面原文；手写层 grant 也未做临时性）。
     { re: /(?:先)?获得\s*(重甲|轻甲|磁反应装甲|海绵装甲|强磁护盾)\s*([一二两三四五六七八九十\d]+)(?:\s*[，,]?\s*直至?本回合结束)?\s*$/, build: (m) => ({ op: 'grant', keyword: KW_CN[m[1]], value: num(m[2]), target: 'self' }) },
+    // ★★ 「使 1 个<限定>获得 +N+N / +N攻击力 / +N防御力」：必须**先锚定句首选靶**，
+    //   否则下面的通用「获得+N+N」会从「获得」起匹配，把「使1个苏联空军」整段吞掉 →
+    //   错解析成 buff target:'self'（给指令自己加身材）。这条排在通用规则之前，严格产出选靶声明。
+    { re: /^使\s*(?:一|1)\s*(?:个|名|辆|架|艘|张)\s*(.+?)\s*获得\s*(?:\+([一二两三四五六七八九十\d]+)\s*[+＋]\s*([一二两三四五六七八九十\d]+)|\+([一二两三四五六七八九十\d]+)\s*(攻击力|防御力))\s*$/,
+      build: (m) => ({
+        op: 'buff',
+        ...(m[3] != null ? { attack: num(m[2]), defense: num(m[3]) }
+          : (m[5] === '防御力' ? { defense: num(m[4]) } : { attack: num(m[4]) })),
+        _targetSpec: { side: /敌|对方|对手/.test(m[1]) ? 'enemy' : /友|我方/.test(m[1]) ? 'friendly' : 'any', filter: targetDescFilter(m[1]) },
+      }) },
     // ⚠「获得（一次）+N+N」：卡面常写「每有一个友方单位，获得**一次**+1+1」——"一次"是次数描述，
     //   由 0.6)「每有」前缀包成 count×times，这里必须容错吞掉，否则整句 unimplemented（2026-09-24 制作者报）。
     { re: /获得\s*(?:一|1)\s*次?\s*\+([一二两三四五六七八九十\d]+)\s*\+([一二两三四五六七八九十\d]+)/, build: (m) => ({ op: 'buff', attack: num(m[1]), defense: num(m[2]), target: 'self' }) },
@@ -3669,6 +3691,14 @@
     //   否则会落到下面第三个分支被改写成 `t1`（= 弹出"选择一个单位"），把卡面语义整个改掉：
     //   实测「…并**使其**获得+1+1」的 buff 被改成让玩家选人（卡面明明是给刚召唤的那张加）。
     //   （`move` 这类已进 NO_TARGET_OPS 的走不到这里，但 buff 等在 needsTarget 里，必须在这挡一道。）
+    // ★ 规则显式声明的选靶规格（「使1个<限定>获得+N+N」）：生成 t1 声明并绑定，绝不退化成 self
+    if (act && !Array.isArray(act) && act._targetSpec) {
+      const spec = act._targetSpec; delete act._targetSpec;
+      const id = 'orcBuffTarget' + (++buffTargetSerial);
+      declare.push(Object.assign({ id, side: spec.side || 'any', kind: 'unit', zone: 'field', prompt: '选择一个单位' },
+        Object.keys(spec.filter || {}).length ? { filter: spec.filter } : {}));
+      act.target = { sel: 'refAll', ref: id };
+    }
     const inlineTarget = act.target && typeof act.target === 'object' && !!act.target.sel;
     // ★ 「本单位X时，获得…」这类**本单位触发**语境 + 正面动作 + 无选靶词
     //   → 默认作用于**自己**（"获得"的主语是本单位），不要再生成"选一个友方单位"。
@@ -3685,6 +3715,8 @@
       // ★ 制作者规则：**非指向性群体增益默认只作用于友方**（即使卡面写"所有"）。
       //   「使场上所有USG和星盟单位获得+2+3」曾因此编成 side:'any'（连敌人一起加）。
       if (sideWeak && POSITIVE[act.op]) side = 'friendly';
+      // ★ 「对所有单位造成伤害」未写阵营时是**双方全体**，不是默认敌方
+      if (!side && /所有单位|全部单位|全体单位/.test(s)) side = 'both';
       if (!side) side = POSITIVE[act.op] ? 'friendly' : (sel === 'one' || !sel ? 'any' : 'enemy');
       if (sel === 'one' || !sel) {
         // 指向性：交给玩家选。「目标」把总部也算进去，「单位」就只有单位

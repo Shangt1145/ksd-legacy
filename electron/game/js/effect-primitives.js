@@ -439,6 +439,7 @@
       if(a.op==='repeat'&&only(['times','actions']))return [{op:'loop',times:clone(a.times),actions:(a.actions||[]).flatMap(rewrite)}];
       // forEach uses target bindings rather than variable bindings. Preserve this distinction.
       const copy=clone(a);for(const k of ['actions','then','else','effects','forEach'])if(Array.isArray(copy[k]))copy[k]=copy[k].flatMap(rewrite);
+      if(Array.isArray(copy.options))for(const option of copy.options)if(Array.isArray(option?.actions))option.actions=option.actions.flatMap(rewrite);
       unresolved.push(a.op);return [copy];
     };
     const actions=(list||[]).flatMap(rewrite);return {actions,unresolved:[...new Set(unresolved)]};
